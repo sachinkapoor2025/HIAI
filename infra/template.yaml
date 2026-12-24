@@ -1,0 +1,307 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: HAI serverless Governance Layer, Human API, and isolated AI runtime
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, prod]
+  AllowedOrigin:
+    Type: String
+    Default: http://localhost:3000
+  HumanCallbackUrl:
+    Type: String
+    Default: http://localhost:3000
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 15
+    MemorySize: 256
+    Architectures: [arm64]
+    Environment:
+      Variables:
+        ENVIRONMENT_NAME: !Ref EnvironmentName
+        TASKS_TABLE: !Ref TasksTable
+        AUDIT_TABLE: !Ref AuditTable
+        KILL_SWITCH_TABLE: !Ref KillSwitchTable
+        APPROVALS_TABLE: !Ref ApprovalsTable
+        AGENTS_TABLE: !Ref AgentsTable
+        NONCES_TABLE: !Ref NoncesTable
+        CONNECTIONS_TABLE: !Ref ConnectionsTable
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub hiai-${EnvironmentName}
+      MfaConfiguration: "ON"
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub hiai-human-${EnvironmentName}
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      CallbackURLs: [!Ref HumanCallbackUrl]
+      SupportedIdentityProviders: [COGNITO]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+
+  TasksTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: taskId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: taskId
+          KeyType: HASH
+
+  AuditTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: eventId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: eventId
+          KeyType: HASH
+
+  KillSwitchTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: scope
+          AttributeType: S
+      KeySchema:
+        - AttributeName: scope
+          KeyType: HASH
+
+  ApprovalsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: approvalId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: approvalId
+          KeyType: HASH
+
+  AgentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: agentId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: agentId
+          KeyType: HASH
+
+  NoncesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: nonce
+          AttributeType: S
+      KeySchema:
+        - AttributeName: nonce
+          KeyType: HASH
+
+  ConnectionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: connectionId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: connectionId
+          KeyType: HASH
+
+  VaultKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: HAI credential vault key
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnableRoot
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: "*"
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref AllowedOrigin]
+        AllowHeaders: [authorization, content-type, x-agent-id]
+        AllowMethods: [GET, POST, OPTIONS]
+      Auth:
+        DefaultAuthorizer: HumanCognito
+        Authorizers:
+          HumanCognito:
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience: [!Ref UserPoolClient]
+            IdentitySource: $request.header.Authorization
+
+  HumanApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub hiai-human-api-${EnvironmentName}
+      Handler: human.handler
+      CodeUri: handlers/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TasksTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ApprovalsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ConnectionsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref AuditTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref KillSwitchTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref AgentsTable
+      Events:
+        Proxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /v1/human/{proxy+}
+            Method: ANY
+
+  GovernanceDashboardFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub hiai-governance-dashboard-${EnvironmentName}
+      Handler: governance.handler
+      CodeUri: handlers/
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref AuditTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref KillSwitchTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref ApprovalsTable
+      Events:
+        Proxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /v1/governance/{proxy+}
+            Method: ANY
+
+  KillSwitchFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub hiai-kill-switch-${EnvironmentName}
+      Handler: killswitch.handler
+      CodeUri: handlers/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref KillSwitchTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TasksTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AuditTable
+      Events:
+        Activate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /v1/human/kill-switch
+            Method: POST
+
+  AiExecuteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub hiai-governance-ai-${EnvironmentName}
+      Handler: ai-execute.handler
+      CodeUri: handlers/
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TasksTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ApprovalsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NoncesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AuditTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref AgentsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref KillSwitchTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref ConnectionsTable
+        - Statement:
+            - Effect: Allow
+              Action: [secretsmanager:GetSecretValue]
+              Resource: !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:hiai/${EnvironmentName}/*
+      Events:
+        Execute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /v1/ai/{proxy+}
+            Method: ANY
+            Auth:
+              Authorizer: NONE
+
+  AiRuntimeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub hiai-ai-runtime-${EnvironmentName}
+      Handler: ai-runtime.handler
+      CodeUri: handlers/
+      Environment:
+        Variables:
+          GOVERNANCE_EXECUTE_NOTE: AI runtime must call Governance. It has no vault permissions.
+      Policies:
+        - Statement:
+            - Effect: Deny
+              Action:
+                - secretsmanager:*
+                - kms:Decrypt
+              Resource: "*"
+      Events:
+        Dispatch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /v1/human/tasks/{taskId}/dispatch
+            Method: POST
+
+Outputs:
+  HttpApiUrl:
+    Value: !GetAtt HttpApi.ApiEndpoint
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  AiRuntimeRoleHint:
+    Value: AI runtime is denied Secrets Manager and KMS decrypt

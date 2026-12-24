@@ -1,0 +1,8 @@
+HAI approved brief
+
+This document is inside the human-authorized folder.
+The AI may request document.read.
+Governance verifies the task scope.
+The Execution Broker reads the file.
+The AI receives this text only.
+Permanent credentials stay in the vault.

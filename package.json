@@ -1,0 +1,32 @@
+{
+  "name": "hiai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Human-AI Interface with an independent Zero-Trust Governance Layer",
+  "scripts": {
+    "dev": "concurrently -n api,web -c cyan,magenta \"npm run dev:api\" \"npm run dev:web\"",
+    "dev:api": "GOVERNANCE_PORT=8788 npm run start --workspace=@hiai/governance-api",
+    "dev:web": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "test": "npm run test --workspace=@hiai/governance-core"
+  },
+  "workspaces": [
+    "packages/governance-core",
+    "services/governance-api"
+  ],
+  "dependencies": {
+    "next": "^15.3.3",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.21",
+    "@types/react": "^19.1.6",
+    "@types/react-dom": "^19.1.5",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}
