@@ -1,0 +1,6 @@
+{
+  "name": "@hiai/ai-agent",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "tsx src/server.ts" }
+}

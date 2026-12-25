@@ -10,6 +10,10 @@ import {
   redactValue,
 } from "../../../packages/governance-core/src/index.ts";
 import type { ApprovalRecord, AuditEvent, TaskRecord } from "../../../packages/governance-core/src/types.ts";
+import { validateMessage } from "../../../packages/protocol/src/validate.ts";
+import type { AgentMessage } from "../../../packages/protocol/src/types.ts";
+import { capabilityUsable } from "../../../packages/local-runtime/src/capabilities.ts";
+import { analyzeAudit } from "../../../packages/local-runtime/src/auditor.ts";
 import { loadStore, saveStore, type LocalStore } from "./store.ts";
 
 const PORT = Number(process.env.GOVERNANCE_PORT ?? 8788);
@@ -20,7 +24,7 @@ function json(res: ServerResponse, status: number, body: unknown) {
   res.writeHead(status, {
     "content-type": "application/json",
     "access-control-allow-origin": ORIGIN,
-    "access-control-allow-headers": "content-type,authorization,x-agent-id",
+    "access-control-allow-headers": "content-type,authorization,x-agent-id,x-sender-id",
     "access-control-allow-methods": "GET,POST,OPTIONS",
   });
   res.end(JSON.stringify(body));
@@ -91,6 +95,24 @@ async function handleAiExecute(store: LocalStore, agentId: string, body: Record<
   const resource = String(body.resource ?? "");
   const args = (body.args as Record<string, unknown>) ?? {};
   const nonce = String(body.nonce ?? "");
+  const capabilityId = String(body.capabilityId ?? "");
+  if (capabilityId) {
+    const capability = store.capabilities.find((item) => item.capabilityId === capabilityId) ?? null;
+    const usable = capabilityUsable(capability);
+    if (!usable.ok) {
+      audit(store, {
+        agentId,
+        taskId,
+        operation,
+        resource,
+        decision: "deny",
+        executionStatus: "blocked",
+        metadata: { reason: usable.reason },
+      });
+      await saveStore(store);
+      return { status: 403, body: { decision: "deny", reason: usable.reason } };
+    }
+  }
   const task = store.tasks.find((item) => item.taskId === taskId) ?? null;
   const agent = store.agents.find((item) => item.agentId === agentId) ?? null;
   const approval =
@@ -161,6 +183,16 @@ async function handleAiExecute(store: LocalStore, agentId: string, body: Record<
     return { status: 403, body: { decision: "deny", reason: decision.reason } };
   }
 
+  const capability = {
+    capabilityId: newId("cap"),
+    taskId,
+    agentId,
+    operation,
+    resource,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  store.capabilities.unshift(capability);
+
   const result = await executeBrokeredOperation({
     operation,
     resource,
@@ -199,6 +231,34 @@ async function dispatchTask(store: LocalStore, task: TaskRecord) {
     return { decision: "deny", reason: "kill_switch_active" };
   }
   task.status = "running";
+  await saveStore(store);
+
+  const aiUrl = process.env.AI_AGENT_URL ?? "http://127.0.0.1:8791";
+  try {
+    const aiResponse = await fetch(`${aiUrl}/v1/ai/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ taskId: task.taskId }),
+    });
+    if (aiResponse.ok || aiResponse.status === 202 || aiResponse.status === 403) {
+      const payload = (await aiResponse.json()) as { result?: { decision?: string; result?: { content?: string } } };
+      const latest = await loadStore();
+      const current = latest.tasks.find((item) => item.taskId === task.taskId) ?? task;
+      if (payload.result?.decision === "allow") {
+        current.status = "completed";
+        current.lastResult = String(payload.result.result?.content ?? "");
+      } else if (payload.result?.decision === "require_approval") {
+        current.status = "awaiting_approval";
+      } else if (aiResponse.status >= 400) {
+        current.status = "failed";
+      }
+      await saveStore(latest);
+      return payload.result ?? payload;
+    }
+  } catch {
+    // Fall back to the in-process broker path if the AI Agent is not running.
+  }
+
   const read = await handleAiExecute(store, task.agentId, {
     taskId: task.taskId,
     operation: "document.read",
@@ -340,7 +400,7 @@ const server = createServer(async (req, res) => {
         const task: TaskRecord = {
           taskId: newId("task"),
           humanId: session.humanId,
-          agentId: "agent_builder",
+          agentId: "ai_agent",
           goal: String(body.goal ?? "Read approved brief"),
           allowedOperations: (body.allowedOperations as string[]) ?? ["document.read"],
           allowedResources: (body.allowedResources as string[]) ?? ["approved/welcome.txt"],
@@ -369,7 +429,9 @@ const server = createServer(async (req, res) => {
           return;
         }
         const result = await dispatchTask(store, task);
-        json(res, 200, { task, result });
+        const latest = await loadStore();
+        const updated = latest.tasks.find((item) => item.taskId === task.taskId) ?? task;
+        json(res, 200, { task: updated, result });
         return;
       }
 
@@ -381,7 +443,7 @@ const server = createServer(async (req, res) => {
           json(res, 404, { error: "approval_not_found" });
           return;
         }
-        if (!humanMayDecideApproval("human", session.humanId, "agent_builder")) {
+        if (!humanMayDecideApproval("human", session.humanId, "ai_agent")) {
           json(res, 403, { error: "ai_cannot_approve" });
           return;
         }
@@ -415,6 +477,9 @@ const server = createServer(async (req, res) => {
           if (task.status === "running" || task.status === "pending" || task.status === "awaiting_approval") {
             task.status = "stopped";
           }
+        }
+        for (const capability of store.capabilities) {
+          if (!capability.revokedAt) capability.revokedAt = new Date().toISOString();
         }
         audit(store, {
           humanId: session.humanId,
@@ -507,12 +572,77 @@ const server = createServer(async (req, res) => {
       }
     }
 
+    if (req.method === "POST" && url.pathname === "/v1/protocol/messages") {
+      const body = (await readBody(req)) as Partial<AgentMessage>;
+      const seen = new Set(store.messageIds);
+      const validation = validateMessage(body, { seenIds: seen });
+      if (!validation.ok) {
+        audit(store, {
+          agentId: String(body.sender_id ?? ""),
+          taskId: String(body.task_id ?? ""),
+          operation: String(body.requested_action ?? ""),
+          resource: String(body.resource ?? ""),
+          decision: "deny",
+          executionStatus: "protocol_rejected",
+          metadata: { reason: validation.reason },
+        });
+        await saveStore(store);
+        json(res, 403, { decision: "deny", reason: validation.reason });
+        return;
+      }
+      store.messageIds.push(String(body.message_id));
+      store.messages.unshift(body as AgentMessage);
+      await saveStore(store);
+      json(res, 202, { accepted: true, message_id: body.message_id });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/platform/status") {
+      json(res, 200, {
+        killSwitch: store.killSwitch,
+        agents: [
+          { id: "hi_agent", role: "HI Agent" },
+          { id: "ai_agent", role: "AI Agent" },
+          { id: "governance", role: "Governance" },
+          { id: "auditor", role: "Auditor" },
+        ],
+      });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/platform/messages") {
+      const session = requireHuman(req, store, true);
+      if (!session) {
+        json(res, 401, { error: "mfa_session_required" });
+        return;
+      }
+      json(res, 200, { messages: store.messages.slice(0, 100) });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/auditor/findings") {
+      const sender = String(req.headers["x-sender-id"] ?? "");
+      const session = requireHuman(req, store, true);
+      if (sender !== "auditor" && !session) {
+        json(res, 401, { error: "auditor_or_human_required" });
+        return;
+      }
+      json(res, 200, { findings: analyzeAudit(store.audit), readOnly: true });
+      return;
+    }
+
+    if (url.pathname.startsWith("/v1/auditor/") && req.method !== "GET") {
+      json(res, 403, { error: "auditor_read_only" });
+      return;
+    }
+
     json(res, 404, { error: "not_found" });
   } catch (error) {
     json(res, 500, { error: "governance_failure", detail: error instanceof Error ? error.message : "unknown" });
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`HAI Governance API listening on ${PORT}`);
+const HOST = process.env.BIND_HOST ?? "127.0.0.1";
+server.listen(PORT, HOST, () => {
+  console.log(`HAI Governance API listening on ${HOST}:${PORT}`);
 });

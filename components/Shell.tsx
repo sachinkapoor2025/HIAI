@@ -7,8 +7,11 @@ import { getToken, setToken } from "@/lib/api";
 
 const links = [
   { href: "/", label: "Human Interface" },
-  { href: "/governance", label: "Governance Layer" },
+  { href: "/hi", label: "HI Agent" },
   { href: "/ai", label: "AI Execution" },
+  { href: "/governance", label: "Governance Layer" },
+  { href: "/auditor", label: "Auditor" },
+  { href: "/activity", label: "Agent Activity" },
 ];
 
 export function Shell({ children }: { children: React.ReactNode }) {
@@ -24,7 +27,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
       <aside className="nav">
         <div className="brand">
           HAI
-          <span>Zero-trust Human–AI control plane</span>
+          <span>Local four-agent control plane</span>
         </div>
         {links.map((link) => (
           <Link key={link.href} href={link.href} className={pathname === link.href ? "active" : ""}>

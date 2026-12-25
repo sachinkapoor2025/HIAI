@@ -1,6 +1,14 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import path from "node:path";
 import type { AgentRecord, ApprovalRecord, AuditEvent, TaskRecord } from "../../../packages/governance-core/src/types.ts";
+import type { AgentMessage } from "../../../packages/protocol/src/types.ts";
+import type { CapabilityRecord } from "../../../packages/local-runtime/src/capabilities.ts";
+import {
+  ensurePostgres,
+  postgresAvailable,
+  readJsonStore,
+  readPostgresStore,
+  writeJsonStore,
+  writePostgresStore,
+} from "../../../packages/local-runtime/src/persist.ts";
 
 export interface HumanRecord {
   humanId: string;
@@ -31,28 +39,28 @@ export interface KillSwitchRecord {
 export interface LocalStore {
   humans: HumanRecord[];
   agents: AgentRecord[];
-  tasks: TaskRecord[];
+  tasks: Array<TaskRecord & { lastResult?: string; owner?: string }>;
   approvals: ApprovalRecord[];
   connections: ConnectionRecord[];
   vault: Record<string, string>;
   documents: Record<string, string>;
   nonces: string[];
+  messageIds: string[];
+  messages: AgentMessage[];
+  capabilities: CapabilityRecord[];
   audit: AuditEvent[];
   killSwitch: KillSwitchRecord;
   sessions: Record<string, { humanId: string; mfa: boolean; exp: number }>;
 }
 
-const STORE_PATH = path.resolve(process.cwd(), "../../data/local-store.json");
-
 export function emptyStore(): LocalStore {
   return {
     humans: [],
     agents: [
-      {
-        agentId: "agent_builder",
-        status: "active",
-        createdByHumanId: "system",
-      },
+      { agentId: "agent_builder", status: "active", createdByHumanId: "system" },
+      { agentId: "ai_agent", status: "active", createdByHumanId: "system" },
+      { agentId: "hi_agent", status: "active", createdByHumanId: "system" },
+      { agentId: "auditor", status: "active", createdByHumanId: "system" },
     ],
     tasks: [],
     approvals: [],
@@ -63,24 +71,47 @@ export function emptyStore(): LocalStore {
         "HAI approved brief\n\nThis document is inside the human-authorized folder.\nThe AI may request document.read.\nGovernance verifies the task scope.\nThe Execution Broker reads the file.\nThe AI receives this text only.\nPermanent credentials stay in the vault.\n",
     },
     nonces: [],
+    messageIds: [],
+    messages: [],
+    capabilities: [],
     audit: [],
     killSwitch: { available: true, active: false, scope: "global" },
     sessions: {},
   };
 }
 
+async function usePostgres(): Promise<string | null> {
+  const url = process.env.DATABASE_URL;
+  if (!url) return null;
+  return (await postgresAvailable(url)) ? url : null;
+}
+
 export async function loadStore(): Promise<LocalStore> {
-  try {
-    const raw = await readFile(STORE_PATH, "utf8");
-    return { ...emptyStore(), ...JSON.parse(raw) } as LocalStore;
-  } catch {
-    const store = emptyStore();
-    await saveStore(store);
-    return store;
+  const fallback = emptyStore();
+  const url = await usePostgres();
+  if (url) {
+    await ensurePostgres(url);
+    const stored = await readPostgresStore(url, fallback);
+    return mergeStore(fallback, stored);
   }
+  const stored = await readJsonStore(fallback);
+  return mergeStore(fallback, stored);
+}
+
+function mergeStore(fallback: LocalStore, stored: LocalStore): LocalStore {
+  const agents = [...fallback.agents];
+  for (const agent of stored.agents ?? []) {
+    if (!agents.some((item) => item.agentId === agent.agentId)) agents.push(agent);
+  }
+  return { ...fallback, ...stored, agents };
 }
 
 export async function saveStore(store: LocalStore): Promise<void> {
-  await mkdir(path.dirname(STORE_PATH), { recursive: true });
-  await writeFile(STORE_PATH, JSON.stringify(store, null, 2));
+  const url = await usePostgres();
+  if (url) {
+    await ensurePostgres(url);
+    await writePostgresStore(url, store);
+    return;
+  }
+  await writeJsonStore(store);
 }

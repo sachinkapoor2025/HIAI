@@ -1,0 +1,6 @@
+{
+  "name": "@hiai/auditor",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "tsx src/server.ts" }
+}

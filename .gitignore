@@ -12,6 +12,7 @@ coverage
 samconfig.toml.bak
 data/local-store.json
 **/local-store.json
+.local/
 data/*.pem
 .turbo
 .amplify

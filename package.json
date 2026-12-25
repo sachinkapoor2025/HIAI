@@ -4,24 +4,36 @@
   "private": true,
   "description": "Human-AI Interface with an independent Zero-Trust Governance Layer",
   "scripts": {
-    "dev": "concurrently -n api,web -c cyan,magenta \"npm run dev:api\" \"npm run dev:web\"",
-    "dev:api": "GOVERNANCE_PORT=8788 npm run start --workspace=@hiai/governance-api",
-    "dev:web": "next dev",
+    "dev": "concurrently -n gov,hi,ai,aud,web -c cyan,green,yellow,magenta,blue \"npm run dev:api\" \"npm run dev:hi\" \"npm run dev:ai\" \"npm run dev:auditor\" \"npm run dev:web\"",
+    "dev:api": "GOVERNANCE_PORT=8788 BIND_HOST=127.0.0.1 DATABASE_URL=${DATABASE_URL:-postgres://127.0.0.1:5432/hiai} npm run start --workspace=@hiai/governance-api",
+    "dev:hi": "npm run start --workspace=@hiai/hi-agent",
+    "dev:ai": "npm run start --workspace=@hiai/ai-agent",
+    "dev:auditor": "npm run start --workspace=@hiai/auditor",
+    "dev:web": "next dev -H 127.0.0.1",
+    "platform:start": "bash scripts/start-local.sh",
+    "platform:stop": "bash scripts/stop-local.sh",
     "build": "next build",
     "start": "next start",
-    "test": "npm run test --workspace=@hiai/governance-core"
+    "test": "npm run test --workspace=@hiai/governance-core && npm run test --workspace=@hiai/protocol && npm run test --workspace=@hiai/local-runtime"
   },
   "workspaces": [
     "packages/governance-core",
-    "services/governance-api"
+    "packages/protocol",
+    "packages/local-runtime",
+    "services/governance-api",
+    "services/hi-agent",
+    "services/ai-agent",
+    "services/auditor"
   ],
   "dependencies": {
     "next": "^15.3.3",
+    "pg": "^8.16.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.21",
+    "@types/pg": "^8.11.14",
     "@types/react": "^19.1.6",
     "@types/react-dom": "^19.1.5",
     "concurrently": "^9.1.2",
