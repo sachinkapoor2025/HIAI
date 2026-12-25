@@ -10,7 +10,7 @@ export async function readBody(req: IncomingMessage): Promise<Record<string, unk
 export function send(res: ServerResponse, status: number, body: unknown) {
   res.writeHead(status, {
     "content-type": "application/json",
-    "access-control-allow-origin": process.env.ALLOWED_ORIGIN ?? "http://localhost:3000",
+    "access-control-allow-origin": process.env.ALLOWED_ORIGIN ?? "http://localhost:3001",
     "access-control-allow-headers": "content-type,authorization,x-agent-id,x-sender-id",
     "access-control-allow-methods": "GET,POST,OPTIONS",
   });

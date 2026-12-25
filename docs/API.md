@@ -26,8 +26,18 @@ Authenticated as an agent. No human admin routes.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/v1/ai/execute` | Request a brokered operation |
+| POST | `/v1/agents/auth/token` | Exchange an agent secret for a short-lived session |
+| POST | `/v1/jit/requests` | Create a scoped JIT access request |
+| GET | `/v1/jit/requests/{id}` | Read own JIT request status |
+| GET | `/v1/jit/grants/{id}` | Read own grant metadata |
+| POST | `/v1/ai/execute` | Request a brokered operation under a live grant |
 | GET | `/v1/ai/tasks/{taskId}` | Task status and prior results |
+| POST | `/v1/human/jit/requests/{id}/decide` | MFA human approve or reject |
+| POST | `/v1/human/jit/grants/{id}/revoke` | Immediate grant revocation |
+| GET | `/v1/audit/verify` | Verify the tamper-evident audit chain |
+| GET | `/v1/auditor/jit` | Read-only JIT requests, approvals, grants, executions, revocations |
+
+See [JIT contracts](JIT_CONTRACTS.md) and [development orchestrator contracts](DEV_ORCHESTRATOR.md).
 
 ### POST `/v1/ai/execute`
 
@@ -40,6 +50,7 @@ Request:
   "resource": "approved/welcome.txt",
   "args": {},
   "nonce": "unique-request-id",
+  "grantId": "grant_123",
   "reason": "Need the approved brief"
 }
 ```

@@ -12,6 +12,7 @@ const links = [
   { href: "/governance", label: "Governance Layer" },
   { href: "/auditor", label: "Auditor" },
   { href: "/activity", label: "Agent Activity" },
+  { href: "/development", label: "Development" },
 ];
 
 export function Shell({ children }: { children: React.ReactNode }) {

@@ -59,6 +59,10 @@ export function validateMessage(
     return { ok: false, reason: "unauthorized_agent_communication" };
   }
 
+  if ((senderRole === "hi_agent" || senderRole === "ai_agent" || senderRole === "auditor") && message.message_type === "jit.revoke") {
+    return { ok: false, reason: "agent_cannot_revoke" };
+  }
+
   const needed = actionForMessage(message.message_type);
   if (!canPerform(senderRole, needed)) {
     return { ok: false, reason: "authority_denied" };

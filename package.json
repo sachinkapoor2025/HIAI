@@ -9,12 +9,12 @@
     "dev:hi": "npm run start --workspace=@hiai/hi-agent",
     "dev:ai": "npm run start --workspace=@hiai/ai-agent",
     "dev:auditor": "npm run start --workspace=@hiai/auditor",
-    "dev:web": "next dev -H 127.0.0.1",
+    "dev:web": "next dev -H 127.0.0.1 -p 3001",
     "platform:start": "bash scripts/start-local.sh",
     "platform:stop": "bash scripts/stop-local.sh",
     "build": "next build",
-    "start": "next start",
-    "test": "npm run test --workspace=@hiai/governance-core && npm run test --workspace=@hiai/protocol && npm run test --workspace=@hiai/local-runtime"
+    "start": "next start -H 127.0.0.1 -p 3001",
+    "test": "npm run test --workspace=@hiai/governance-core && npm run test --workspace=@hiai/protocol && npm run test --workspace=@hiai/local-runtime && vitest run services/governance-api/src/jit.security.test.ts services/governance-api/src/jit.migration.test.ts services/governance-api/src/dev.security.test.ts services/ai-agent/src/jit-run.test.ts services/shared/agent-auth.test.ts services/auditor/src/handler.test.ts"
   },
   "workspaces": [
     "packages/governance-core",

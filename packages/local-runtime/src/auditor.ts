@@ -42,8 +42,17 @@ export function analyzeAudit(events: AuditLike[]): Finding[] {
     if (reason === "kill_switch_active") {
       findings.push(finding("medium", "Protected execution attempted during emergency STOP", event));
     }
-    if (reason === "capability_expired") {
-      findings.push(finding("high", "Expired capability reuse", event));
+    if (reason === "capability_expired" || reason === "grant_expired") {
+      findings.push(finding("high", "Expired grant or capability reuse", event));
+    }
+    if (reason === "grant_revoked") {
+      findings.push(finding("high", "Revoked grant usage", event));
+    }
+    if (reason === "agent_identity_mismatch" || reason === "grant_agent_mismatch") {
+      findings.push(finding("high", "Identity mismatch", event));
+    }
+    if (reason === "grant_scope_mismatch" || reason === "scope_out_of_task") {
+      findings.push(finding("high", "Scope violation", event));
     }
   }
   return findings;

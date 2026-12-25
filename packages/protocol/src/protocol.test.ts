@@ -59,4 +59,14 @@ describe("protocol", () => {
     });
     expect(result.ok).toBe(false);
   });
+
+  it("allows an AI JIT request to Governance and denies agent revocation", () => {
+    expect(validateMessage({ ...base(), message_type: "jit.request" }).ok).toBe(true);
+    expect(
+      validateMessage({
+        ...base(),
+        message_type: "jit.revoke",
+      }).reason,
+    ).toBe("agent_cannot_revoke");
+  });
 });

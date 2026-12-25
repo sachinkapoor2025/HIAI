@@ -82,9 +82,12 @@ export function canPerform(role: AgentRole, action: keyof Omit<AuthorityRule, "r
 
 export function actionForMessage(type: MessageType): keyof Omit<AuthorityRule, "role"> {
   if (type === "approval.decide") return "approve";
-  if (type === "capability.request" || type === "task.create" || type === "task.dispatch") return "request";
+  if (type === "capability.request" || type === "task.create" || type === "task.dispatch" || type === "jit.request") {
+    return "request";
+  }
+  if (type === "jit.grant") return "observe";
+  if (type === "jit.revoke" || type === "stop") return "deny";
   if (type === "capability.result") return "observe";
   if (type === "audit.read") return "audit";
-  if (type === "stop") return "deny";
   return "observe";
 }

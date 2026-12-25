@@ -18,6 +18,7 @@ export ALLOWED_ORIGIN=http://localhost:3001
 # --------------------------------------------------
 export GOVERNANCE_URL=http://127.0.0.1:8788
 export AI_AGENT_URL=http://127.0.0.1:8791
+export AGENT_AUTH_REQUIRE_TOKEN=true
 
 # --------------------------------------------------
 # Local AI configuration

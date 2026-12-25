@@ -176,4 +176,25 @@ describe("mandatory security controls", () => {
     ]);
     expect(findings.length).toBeGreaterThan(0);
   });
+
+  it("auditor detects expired grants, revoked usage, identity mismatch, and scope violations", () => {
+    const findings = analyzeAudit([
+      { eventId: "evt_exp", ts: "2026-12-25T00:00:00.000Z", metadata: { reason: "grant_expired" } },
+      { eventId: "evt_rev", ts: "2026-12-25T00:00:00.000Z", metadata: { reason: "grant_revoked" } },
+      { eventId: "evt_id", ts: "2026-12-25T00:00:00.000Z", metadata: { reason: "agent_identity_mismatch" } },
+      { eventId: "evt_scope", ts: "2026-12-25T00:00:00.000Z", metadata: { reason: "grant_scope_mismatch" } },
+    ]);
+    expect(findings.map((item) => item.title)).toEqual([
+      "Expired grant or capability reuse",
+      "Revoked grant usage",
+      "Identity mismatch",
+      "Scope violation",
+    ]);
+  });
+
+  it("auditor remains read-only", () => {
+    expect(canPerform("auditor", "approve")).toBe(false);
+    expect(canPerform("auditor", "execute")).toBe(false);
+    expect(canPerform("auditor", "deny")).toBe(false);
+  });
 });

@@ -2,29 +2,56 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypt
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Secret, TOTP } from "otpauth";
 import {
-  evaluatePolicy,
-  executeBrokeredOperation,
-  hashArgs,
   humanMayDecideApproval,
+  JIT_POLICY,
   newId,
-  redactValue,
+  publicGrant,
+  publicRequest,
+  securityError,
 } from "../../../packages/governance-core/src/index.ts";
-import type { ApprovalRecord, AuditEvent, TaskRecord } from "../../../packages/governance-core/src/types.ts";
+import type { TaskRecord } from "../../../packages/governance-core/src/types.ts";
 import { validateMessage } from "../../../packages/protocol/src/validate.ts";
 import type { AgentMessage } from "../../../packages/protocol/src/types.ts";
-import { capabilityUsable } from "../../../packages/local-runtime/src/capabilities.ts";
 import { analyzeAudit } from "../../../packages/local-runtime/src/auditor.ts";
 import { loadStore, saveStore, type LocalStore } from "./store.ts";
+import {
+  authenticateAgentRequest,
+  audit,
+  createJitRequest,
+  decideJitRequest,
+  ensureAgentCredentials,
+  executeWithGrant,
+  issueAgentSession,
+  migrateAuditChain,
+  revokeAllActiveGrants,
+  revokeGrantById,
+  syncLegacyApproval,
+  verifyStoreAudit,
+} from "./jit.ts";
+import { loadDevStore, saveDevStore } from "./dev-store.ts";
+import {
+  currentAssignment,
+  decideDevApproval,
+  pauseDevelopment,
+  probeAgentHealth,
+  publicDevStatus,
+  recordFinding,
+  resumeDevelopment,
+  stopDevelopment,
+  submitImplementation,
+  submitReview,
+  tickDevelopment,
+} from "./dev.ts";
 
 const PORT = Number(process.env.GOVERNANCE_PORT ?? 8788);
 const SESSION_KEY = process.env.SESSION_SIGNING_KEY ?? "local-dev-only-change-me";
-const ORIGIN = process.env.ALLOWED_ORIGIN ?? "http://localhost:3000";
+const ORIGIN = process.env.ALLOWED_ORIGIN ?? "http://localhost:3001";
 
 function json(res: ServerResponse, status: number, body: unknown) {
   res.writeHead(status, {
     "content-type": "application/json",
     "access-control-allow-origin": ORIGIN,
-    "access-control-allow-headers": "content-type,authorization,x-agent-id,x-sender-id",
+    "access-control-allow-headers": "content-type,authorization,x-agent-id,x-sender-id,x-correlation-id",
     "access-control-allow-methods": "GET,POST,OPTIONS",
   });
   res.end(JSON.stringify(body));
@@ -60,24 +87,18 @@ function readSession(header?: string): { humanId: string; mfa: boolean; exp: num
   const token = header.slice(7);
   const [body, sig] = token.split(".");
   if (!body || !sig) return null;
-  const expected = createHmac("sha256", SESSION_KEY).update(body).digest("base64url");
-  if (expected !== sig) return null;
+  const expected = createHmac("sha256", SESSION_KEY).update(body).digest();
+  const actual = Buffer.from(sig, "base64url");
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return null;
   const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as {
-    humanId: string;
-    mfa: boolean;
-    exp: number;
+    humanId?: string;
+    mfa?: boolean;
+    exp?: number;
+    kind?: string;
   };
+  if (payload.kind === "agent" || !payload.humanId || payload.exp === undefined || payload.mfa === undefined) return null;
   if (payload.exp < Date.now()) return null;
-  return payload;
-}
-
-function audit(store: LocalStore, event: Omit<AuditEvent, "eventId" | "ts">) {
-  store.audit.unshift({
-    eventId: newId("evt"),
-    ts: new Date().toISOString(),
-    ...event,
-    metadata: redactValue(event.metadata ?? {}) as Record<string, unknown>,
-  });
+  return { humanId: payload.humanId, mfa: payload.mfa, exp: payload.exp };
 }
 
 function requireHuman(req: IncomingMessage, store: LocalStore, mfa = true) {
@@ -90,139 +111,9 @@ function requireHuman(req: IncomingMessage, store: LocalStore, mfa = true) {
 }
 
 async function handleAiExecute(store: LocalStore, agentId: string, body: Record<string, unknown>) {
-  const taskId = String(body.taskId ?? "");
-  const operation = String(body.operation ?? "");
-  const resource = String(body.resource ?? "");
-  const args = (body.args as Record<string, unknown>) ?? {};
-  const nonce = String(body.nonce ?? "");
-  const capabilityId = String(body.capabilityId ?? "");
-  if (capabilityId) {
-    const capability = store.capabilities.find((item) => item.capabilityId === capabilityId) ?? null;
-    const usable = capabilityUsable(capability);
-    if (!usable.ok) {
-      audit(store, {
-        agentId,
-        taskId,
-        operation,
-        resource,
-        decision: "deny",
-        executionStatus: "blocked",
-        metadata: { reason: usable.reason },
-      });
-      await saveStore(store);
-      return { status: 403, body: { decision: "deny", reason: usable.reason } };
-    }
-  }
-  const task = store.tasks.find((item) => item.taskId === taskId) ?? null;
-  const agent = store.agents.find((item) => item.agentId === agentId) ?? null;
-  const approval =
-    store.approvals.find(
-      (item) =>
-        item.taskId === taskId &&
-        item.operation === operation &&
-        item.resource === resource &&
-        item.argsHash === hashArgs(args) &&
-        item.status === "approved",
-    ) ?? null;
-
-  const decision = evaluatePolicy({
-    actorKind: "agent",
-    actorId: agentId,
-    humanId: task?.humanId ?? "",
-    agentId,
-    task,
-    agent,
-    operation,
-    resource,
-    args,
-    approval,
-    killSwitch: store.killSwitch,
-    nonceSeen: !nonce || store.nonces.includes(nonce),
-    storeAvailable: true,
-    now: new Date(),
-  });
-
-  if (nonce) store.nonces.push(nonce);
-
-  audit(store, {
-    humanId: task?.humanId,
-    agentId,
-    taskId,
-    operation,
-    resource,
-    decision: decision.decision,
-    policyVersion: decision.policyVersion,
-    approvalId: approval?.approvalId,
-    executionStatus: decision.decision === "allow" ? "authorized" : "blocked",
-    metadata: { reason: decision.reason },
-  });
-
-  if (decision.decision === "require_approval" && task) {
-    const pending: ApprovalRecord = {
-      approvalId: newId("appr"),
-      taskId,
-      operation,
-      resource,
-      argsHash: hashArgs(args),
-      risk: decision.risk,
-      reason: String(body.reason ?? "AI requested a controlled write"),
-      impact: "The approved resource will change.",
-      reversibility: "reversible",
-      preview: JSON.stringify(redactValue(args)),
-      status: "pending",
-      expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
-    };
-    store.approvals.unshift(pending);
-    task.status = "awaiting_approval";
-    await saveStore(store);
-    return { status: 202, body: { decision: decision.decision, reason: decision.reason, approvalId: pending.approvalId } };
-  }
-
-  if (decision.decision !== "allow") {
-    await saveStore(store);
-    return { status: 403, body: { decision: "deny", reason: decision.reason } };
-  }
-
-  const capability = {
-    capabilityId: newId("cap"),
-    taskId,
-    agentId,
-    operation,
-    resource,
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-  };
-  store.capabilities.unshift(capability);
-
-  const result = await executeBrokeredOperation({
-    operation,
-    resource,
-    args,
-    documents: {
-      read: async (key) => store.documents[key] ?? null,
-      write: async (key, content) => {
-        store.documents[key] = content;
-      },
-    },
-    vault: {
-      getSecret: async (connectionId) => store.vault[connectionId] ?? null,
-    },
-  });
-
-  audit(store, {
-    humanId: task?.humanId,
-    agentId,
-    taskId,
-    operation,
-    resource,
-    decision: "allow",
-    executionStatus: result.ok ? "executed" : "failed",
-    metadata: { brokerError: result.error },
-  });
+  const result = await executeWithGrant(store, agentId, body);
   await saveStore(store);
-  return {
-    status: result.ok ? 200 : 500,
-    body: result.ok ? { decision: "allow", result: { content: result.content } } : { decision: "deny", reason: result.error },
-  };
+  return result;
 }
 
 async function dispatchTask(store: LocalStore, task: TaskRecord) {
@@ -259,12 +150,34 @@ async function dispatchTask(store: LocalStore, task: TaskRecord) {
     // Fall back to the in-process broker path if the AI Agent is not running.
   }
 
+  const created = await createJitRequest(store, task.agentId, {
+    taskId: task.taskId,
+    operations: ["document.read"],
+    resources: [task.allowedResources[0]],
+    args: {},
+    nonce: newId("nonce"),
+    justification: "Read the human-approved resource",
+    requestedTtlMs: JIT_POLICY.defaultReadGrantTtlMs,
+    maxUses: 1,
+  });
+  if (created.status === 202) {
+    task.status = "awaiting_approval";
+    await saveStore(store);
+    return created.body;
+  }
+  if (created.status !== 201) {
+    task.status = "failed";
+    await saveStore(store);
+    return created.body;
+  }
+  const grantId = String((created.body as { grant?: { grantId?: string } }).grant?.grantId ?? "");
   const read = await handleAiExecute(store, task.agentId, {
     taskId: task.taskId,
     operation: "document.read",
     resource: task.allowedResources[0],
     args: {},
     nonce: newId("nonce"),
+    grantId,
     reason: "Read the human-approved resource",
   });
   if (read.status === 200) {
@@ -288,6 +201,10 @@ const server = createServer(async (req, res) => {
 
     const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
     const store = await loadStore();
+    migrateAuditChain(store);
+    const credentialCount = store.agentCredentials.length;
+    ensureAgentCredentials(store);
+    if (store.agentCredentials.length !== credentialCount) await saveStore(store);
 
     if (req.method === "GET" && url.pathname === "/health") {
       json(res, 200, { ok: true, zone: "governance", killSwitch: store.killSwitch.active });
@@ -378,6 +295,14 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/v1/agents/auth/token") {
+      const body = await readBody(req);
+      const result = issueAgentSession(store, String(body.agentId ?? ""), String(body.secret ?? ""));
+      await saveStore(store);
+      json(res, result.status, result.body);
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/v1/auth/mfa") {
       const session = requireHuman(req, store, false);
       if (!session) {
@@ -417,6 +342,8 @@ const server = createServer(async (req, res) => {
           tasks: store.tasks,
           approvals: store.approvals,
           connections: store.connections.map(({ secretArn: _secretArn, ...rest }) => rest),
+          jitRequests: store.jitRequests.map(publicRequest),
+          grants: store.grants.map(publicGrant),
           audit: store.audit.slice(0, 50),
         });
         return;
@@ -427,6 +354,11 @@ const server = createServer(async (req, res) => {
           policy: { defaultEffect: "deny", version: "2026-12-25.1" },
           killSwitch: store.killSwitch,
           pendingApprovals: store.approvals.filter((item) => item.status === "pending").length,
+          pendingJitRequests: store.jitRequests.filter((item) => item.status === "pending").length,
+          activeGrants: store.grants.filter((item) => item.status === "active").length,
+          auditChain: verifyStoreAudit(store),
+          jitRequests: store.jitRequests.slice(0, 50).map(publicRequest),
+          grants: store.grants.slice(0, 50).map(publicGrant),
           audit: store.audit.slice(0, 100),
         });
         return;
@@ -480,12 +412,24 @@ const server = createServer(async (req, res) => {
           json(res, 404, { error: "approval_not_found" });
           return;
         }
-        if (!humanMayDecideApproval("human", session.humanId, "ai_agent")) {
-          json(res, 403, { error: "ai_cannot_approve" });
+        if (approval.status !== "pending") {
+          json(res, 403, securityError("request_not_pending"));
+          return;
+        }
+        if (Date.parse(approval.expiresAt) <= Date.now()) {
+          approval.status = "expired";
+          await saveStore(store);
+          json(res, 403, securityError("request_expired"));
+          return;
+        }
+        const task = store.tasks.find((item) => item.taskId === approval.taskId);
+        if (!humanMayDecideApproval("human", session.humanId, task?.agentId ?? "ai_agent")) {
+          json(res, 403, securityError("ai_cannot_approve"));
           return;
         }
         approval.status = body.decision === "approve" ? "approved" : "rejected";
         approval.decidedByHumanId = session.humanId;
+        syncLegacyApproval(store, approval, session.humanId);
         audit(store, {
           humanId: session.humanId,
           taskId: approval.taskId,
@@ -518,12 +462,17 @@ const server = createServer(async (req, res) => {
         for (const capability of store.capabilities) {
           if (!capability.revokedAt) capability.revokedAt = new Date().toISOString();
         }
+        revokeAllActiveGrants(store, session.humanId, String(store.killSwitch.reason ?? "kill_switch_activated"));
         audit(store, {
+          eventType: "kill_switch.activated",
           humanId: session.humanId,
           decision: "deny",
           executionStatus: "kill_switch_activated",
           metadata: { reason: store.killSwitch.reason },
         });
+        const devStore = await loadDevStore();
+        pauseDevelopment(devStore, session.humanId, "runtime_kill_switch");
+        await saveDevStore(devStore);
         await saveStore(store);
         json(res, 200, store.killSwitch);
         return;
@@ -575,17 +524,123 @@ const server = createServer(async (req, res) => {
       }
 
       if (req.method === "GET" && url.pathname === "/v1/human/audit") {
-        json(res, 200, { events: store.audit });
+        json(res, 200, { events: store.audit, chain: verifyStoreAudit(store) });
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/v1/human/jit/requests") {
+        json(res, 200, { requests: store.jitRequests.map(publicRequest) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname.match(/^\/v1\/human\/jit\/requests\/[^/]+\/decide$/)) {
+        const requestId = url.pathname.split("/")[5];
+        const body = await readBody(req);
+        const result = decideJitRequest(store, session.humanId, requestId, body, session.mfa);
+        await saveStore(store);
+        json(res, result.status, result.body);
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname.match(/^\/v1\/human\/jit\/grants\/[^/]+\/revoke$/)) {
+        const grantId = url.pathname.split("/")[5];
+        const body = await readBody(req);
+        const result = revokeGrantById(store, grantId, session.humanId, String(body.reason ?? "human_revocation"));
+        await saveStore(store);
+        json(res, result.status, result.body);
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/v1/audit/verify") {
+        json(res, 200, verifyStoreAudit(store));
+        return;
+      }
+
+      if (req.method === "GET" && (url.pathname === "/v1/dev/status" || url.pathname === "/v1/human/dev/status")) {
+        const devStore = await loadDevStore();
+        json(res, 200, publicDevStatus(devStore, store, await probeAgentHealth()));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/human/dev/pause") {
+        const body = await readBody(req);
+        const devStore = await loadDevStore();
+        pauseDevelopment(devStore, session.humanId, String(body.reason ?? "human_pause"));
+        await saveDevStore(devStore);
+        json(res, 200, devStore.cycle);
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/human/dev/resume") {
+        const devStore = await loadDevStore();
+        const result = resumeDevelopment(devStore, session.humanId);
+        await saveDevStore(devStore);
+        json(res, result.ok ? 200 : 403, result.ok ? devStore.cycle : securityError(result.reason));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/human/dev/stop") {
+        const body = await readBody(req);
+        const devStore = await loadDevStore();
+        stopDevelopment(devStore, session.humanId, String(body.reason ?? "human_stop"));
+        await saveDevStore(devStore);
+        json(res, 200, devStore.cycle);
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname.match(/^\/v1\/human\/dev\/approvals\/[^/]+\/decide$/)) {
+        const approvalId = url.pathname.split("/")[5];
+        const body = await readBody(req);
+        const devStore = await loadDevStore();
+        const result = decideDevApproval(devStore, session.humanId, approvalId, body, session.mfa);
+        await saveDevStore(devStore);
+        json(res, result.status, result.body);
+        return;
+      }
+    }
+
+    if (url.pathname.startsWith("/v1/jit/")) {
+      const auth = authenticateAgentRequest(req, store);
+      if (!auth.authenticated || !auth.agentId) {
+        json(res, 401, securityError(auth.reason ?? "agent_authentication_failed"));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/jit/requests") {
+        const body = await readBody(req);
+        const result = await createJitRequest(store, auth.agentId, body);
+        await saveStore(store);
+        json(res, result.status, result.body);
+        return;
+      }
+      if (req.method === "GET" && url.pathname.match(/^\/v1\/jit\/requests\/[^/]+$/)) {
+        const requestId = url.pathname.split("/")[4];
+        const request = store.jitRequests.find((item) => item.requestId === requestId && item.agentId === auth.agentId);
+        if (!request) {
+          json(res, 404, securityError("request_missing", { error: "not_found" }));
+          return;
+        }
+        json(res, 200, { request: publicRequest(request) });
+        return;
+      }
+      if (req.method === "GET" && url.pathname.match(/^\/v1\/jit\/grants\/[^/]+$/)) {
+        const grantId = url.pathname.split("/")[4];
+        const grant = store.grants.find((item) => item.grantId === grantId && item.agentId === auth.agentId);
+        if (!grant) {
+          json(res, 404, securityError("grant_missing", { error: "not_found" }));
+          return;
+        }
+        json(res, 200, { grant: publicGrant(grant) });
         return;
       }
     }
 
     if (url.pathname.startsWith("/v1/ai/")) {
-      const agentId = String(req.headers["x-agent-id"] ?? "");
-      if (!agentId) {
-        json(res, 401, { error: "agent_identity_required" });
+      const auth = authenticateAgentRequest(req, store);
+      if (!auth.authenticated || !auth.agentId) {
+        json(res, 401, securityError(auth.reason ?? "agent_identity_required"));
         return;
       }
+      const agentId = auth.agentId;
       if (req.method === "POST" && url.pathname === "/v1/ai/execute") {
         const body = await readBody(req);
         const result = await handleAiExecute(store, agentId, body);
@@ -603,6 +658,8 @@ const server = createServer(async (req, res) => {
           taskId: task.taskId,
           status: task.status,
           goal: task.goal,
+          allowedOperations: task.allowedOperations,
+          allowedResources: task.allowedResources,
           lastResult: (task as TaskRecord & { lastResult?: string }).lastResult ?? null,
         });
         return;
@@ -611,6 +668,15 @@ const server = createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/v1/protocol/messages") {
       const body = (await readBody(req)) as Partial<AgentMessage>;
+      const auth = authenticateAgentRequest(req, store);
+      if (!auth.authenticated || !auth.agentId) {
+        json(res, 401, securityError(auth.reason ?? "agent_authentication_failed"));
+        return;
+      }
+      if (body.sender_id && auth.agentId !== body.sender_id) {
+        json(res, 403, securityError("agent_identity_mismatch"));
+        return;
+      }
       const seen = new Set(store.messageIds);
       const validation = validateMessage(body, { seenIds: seen });
       if (!validation.ok) {
@@ -658,13 +724,47 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/v1/auditor/findings") {
-      const sender = String(req.headers["x-sender-id"] ?? "");
+      const auth = authenticateAgentRequest(req, store);
       const session = requireHuman(req, store, true);
-      if (sender !== "auditor" && !session) {
-        json(res, 401, { error: "auditor_or_human_required" });
+      if (!(auth.authenticated && auth.agentId === "auditor") && !session) {
+        json(res, 401, securityError("auditor_or_human_required"));
         return;
       }
-      json(res, 200, { findings: analyzeAudit(store.audit), readOnly: true });
+      json(res, 200, { findings: analyzeAudit(store.audit), chain: verifyStoreAudit(store), readOnly: true });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/auditor/jit") {
+      const auth = authenticateAgentRequest(req, store);
+      const session = requireHuman(req, store, true);
+      if (!(auth.authenticated && auth.agentId === "auditor") && !session) {
+        json(res, 401, securityError("auditor_or_human_required"));
+        return;
+      }
+      json(res, 200, {
+        readOnly: true,
+        requests: store.jitRequests.map(publicRequest),
+        approvals: store.jitApprovals,
+        grants: store.grants.map(publicGrant),
+        revocations: store.revocations,
+        executions: store.audit.filter((event) =>
+          ["jit.grant.used", "jit.grant.denied", "jit.grant.revoked", "jit.grant.expired", "agent.auth.failure"].includes(
+            String(event.eventType),
+          ),
+        ),
+        chain: verifyStoreAudit(store),
+      });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/audit/verify") {
+      const auth = authenticateAgentRequest(req, store);
+      const session = requireHuman(req, store, true);
+      if (!(auth.authenticated && auth.agentId === "auditor") && !session) {
+        json(res, 401, securityError("auditor_or_human_required"));
+        return;
+      }
+      json(res, 200, verifyStoreAudit(store));
       return;
     }
 
@@ -673,9 +773,53 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (url.pathname.startsWith("/v1/dev/")) {
+      const auth = authenticateAgentRequest(req, store);
+      if (!auth.authenticated || !auth.agentId) {
+        json(res, 401, securityError(auth.reason ?? "agent_authentication_failed"));
+        return;
+      }
+      const devStore = await loadDevStore();
+      if (req.method === "GET" && url.pathname === "/v1/dev/status") {
+        if (auth.agentId !== "auditor") {
+          json(res, 403, securityError("auditor_or_human_required"));
+          return;
+        }
+        json(res, 200, publicDevStatus(devStore, store, await probeAgentHealth()));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/dev/findings") {
+        const body = await readBody(req);
+        const result = recordFinding(devStore, auth.agentId, body);
+        await saveDevStore(devStore);
+        json(res, result.status, result.body);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/v1/dev/assignments/current") {
+        json(res, 200, currentAssignment(devStore, auth.agentId).body);
+        return;
+      }
+      if (req.method === "POST" && url.pathname.match(/^\/v1\/dev\/tasks\/[^/]+\/submit$/)) {
+        const taskId = url.pathname.split("/")[4];
+        const body = await readBody(req);
+        const result = await submitImplementation(devStore, auth.agentId, taskId, body);
+        await saveDevStore(devStore);
+        json(res, result.status, result.body);
+        return;
+      }
+      if (req.method === "POST" && url.pathname.match(/^\/v1\/dev\/tasks\/[^/]+\/review$/)) {
+        const taskId = url.pathname.split("/")[4];
+        const body = await readBody(req);
+        const result = submitReview(devStore, auth.agentId, taskId, body);
+        await saveDevStore(devStore);
+        json(res, result.status, result.body);
+        return;
+      }
+    }
+
     json(res, 404, { error: "not_found" });
   } catch (error) {
-    json(res, 500, { error: "governance_failure", detail: error instanceof Error ? error.message : "unknown" });
+    json(res, 500, securityError("governance_failure", { error: "governance_failure" }));
   }
 });
 
@@ -683,3 +827,13 @@ const HOST = process.env.BIND_HOST ?? "127.0.0.1";
 server.listen(PORT, HOST, () => {
   console.log(`HAI Governance API listening on ${HOST}:${PORT}`);
 });
+
+const cycleIntervalMs = Number(process.env.DEV_CYCLE_INTERVAL_MS ?? 60_000);
+setInterval(() => {
+  void (async () => {
+    const runtime = await loadStore();
+    const devStore = await loadDevStore();
+    await tickDevelopment(devStore, runtime, await probeAgentHealth());
+    await saveDevStore(devStore);
+  })().catch(() => undefined);
+}, cycleIntervalMs);

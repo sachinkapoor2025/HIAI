@@ -1,4 +1,14 @@
-import type { AgentRecord, ApprovalRecord, AuditEvent, TaskRecord } from "../../../packages/governance-core/src/types.ts";
+import type { AgentRecord, ApprovalRecord, TaskRecord } from "../../../packages/governance-core/src/types.ts";
+import type {
+  AccessGrant,
+  AgentCredentialRecord,
+  AgentSessionRecord,
+  HumanApprovalDecision,
+  JitAccessRequest,
+  JitAuditEvent,
+  RevocationRecord,
+} from "../../../packages/governance-core/src/jit/types.ts";
+import { hashAgentSecret } from "../../../packages/governance-core/src/jit/auth.ts";
 import type { AgentMessage } from "../../../packages/protocol/src/types.ts";
 import type { CapabilityRecord } from "../../../packages/local-runtime/src/capabilities.ts";
 import {
@@ -9,6 +19,7 @@ import {
   writeJsonStore,
   writePostgresStore,
 } from "../../../packages/local-runtime/src/persist.ts";
+import { localSecretFor } from "./agent-secrets.ts";
 
 export interface HumanRecord {
   humanId: string;
@@ -48,20 +59,28 @@ export interface LocalStore {
   messageIds: string[];
   messages: AgentMessage[];
   capabilities: CapabilityRecord[];
-  audit: AuditEvent[];
+  audit: JitAuditEvent[];
   killSwitch: KillSwitchRecord;
   sessions: Record<string, { humanId: string; mfa: boolean; exp: number }>;
+  agentCredentials: AgentCredentialRecord[];
+  agentSessions: AgentSessionRecord[];
+  jitRequests: JitAccessRequest[];
+  jitApprovals: HumanApprovalDecision[];
+  grants: AccessGrant[];
+  revocations: RevocationRecord[];
 }
+
+const DEFAULT_AGENTS: AgentRecord[] = [
+  { agentId: "agent_builder", status: "active", createdByHumanId: "system" },
+  { agentId: "ai_agent", status: "active", createdByHumanId: "system" },
+  { agentId: "hi_agent", status: "active", createdByHumanId: "system" },
+  { agentId: "auditor", status: "active", createdByHumanId: "system" },
+];
 
 export function emptyStore(): LocalStore {
   return {
     humans: [],
-    agents: [
-      { agentId: "agent_builder", status: "active", createdByHumanId: "system" },
-      { agentId: "ai_agent", status: "active", createdByHumanId: "system" },
-      { agentId: "hi_agent", status: "active", createdByHumanId: "system" },
-      { agentId: "auditor", status: "active", createdByHumanId: "system" },
-    ],
+    agents: DEFAULT_AGENTS.map((agent) => ({ ...agent })),
     tasks: [],
     approvals: [],
     connections: [],
@@ -77,6 +96,23 @@ export function emptyStore(): LocalStore {
     audit: [],
     killSwitch: { available: true, active: false, scope: "global" },
     sessions: {},
+    agentCredentials: DEFAULT_AGENTS.map((agent) => credentialFor(agent.agentId)),
+    agentSessions: [],
+    jitRequests: [],
+    jitApprovals: [],
+    grants: [],
+    revocations: [],
+  };
+}
+
+function credentialFor(agentId: string): AgentCredentialRecord {
+  const secret = localSecretFor(agentId) ?? `unissued-${agentId}`;
+  return {
+    credentialId: `cred_${agentId}`,
+    agentId,
+    secretHash: hashAgentSecret(secret),
+    status: "active",
+    createdAt: new Date().toISOString(),
   };
 }
 
@@ -103,7 +139,24 @@ function mergeStore(fallback: LocalStore, stored: LocalStore): LocalStore {
   for (const agent of stored.agents ?? []) {
     if (!agents.some((item) => item.agentId === agent.agentId)) agents.push(agent);
   }
-  return { ...fallback, ...stored, agents };
+  const agentCredentials = [...(stored.agentCredentials ?? [])];
+  for (const credential of fallback.agentCredentials) {
+    if (!agentCredentials.some((item) => item.agentId === credential.agentId)) {
+      agentCredentials.push(credential);
+    }
+  }
+  return {
+    ...fallback,
+    ...stored,
+    agents,
+    agentCredentials,
+    agentSessions: stored.agentSessions ?? [],
+    jitRequests: stored.jitRequests ?? [],
+    jitApprovals: stored.jitApprovals ?? [],
+    grants: stored.grants ?? [],
+    revocations: stored.revocations ?? [],
+    audit: stored.audit ?? [],
+  };
 }
 
 export async function saveStore(store: LocalStore): Promise<void> {
