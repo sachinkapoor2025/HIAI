@@ -17,3 +17,5 @@ data/*.pem
 .turbo
 .amplify
 amplify_outputs.json
+
+models/whisper/*.bin
