@@ -50,3 +50,31 @@ pre { white-space: pre-wrap; background: #10161c; padding: 12px; border: 1px sol
   .shell { grid-template-columns: 1fr; }
   .grid { grid-template-columns: 1fr 1fr; }
 }
+
+/* Local voice assistant */
+.voice-card { margin-top: 20px; }
+.voice-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.voice-controls { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0 12px; }
+.voice-button { min-width: 170px; }
+.voice-status { margin: 12px 0; }
+.conversation {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 18px;
+  max-height: 520px;
+  overflow-y: auto;
+}
+.message {
+  max-width: 85%;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  background: #10161c;
+}
+.message.user { align-self: flex-end; border-color: #315d91; }
+.message.assistant { align-self: flex-start; border-color: #286348; }
+.message p { margin: 8px 0 0; white-space: pre-wrap; line-height: 1.5; }
+@media (max-width: 600px) {
+  .message { max-width: 100%; }
+  .voice-heading { flex-direction: column; }
+}

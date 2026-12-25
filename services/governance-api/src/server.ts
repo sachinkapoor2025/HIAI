@@ -341,6 +341,43 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/v1/auth/mfa/rotate") {
+      const session = requireHuman(req, store, false);
+      if (!session) {
+        json(res, 401, { error: "temporary_login_required" });
+        return;
+      }
+
+      const body = await readBody(req);
+      const human = store.humans.find((item) => item.humanId === session.humanId);
+
+      if (!human || !verifyPassword(String(body.password ?? ""), human.passwordHash)) {
+        json(res, 401, { error: "password_verification_failed" });
+        return;
+      }
+
+      const totpSecret = new Secret({ size: 20 }).base32;
+      human.totpSecret = totpSecret;
+      human.mfaEnabled = true;
+
+      store.sessions[human.humanId] = {
+        humanId: human.humanId,
+        mfa: false,
+        exp: Date.now() + 10 * 60_000,
+      };
+
+      await saveStore(store);
+
+      const totp = new TOTP({
+        issuer: "HAI",
+        label: human.email,
+        secret: Secret.fromBase32(totpSecret),
+      });
+
+      json(res, 200, { totpSecret, otpauth: totp.toString() });
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/v1/auth/mfa") {
       const session = requireHuman(req, store, false);
       if (!session) {
