@@ -14,6 +14,7 @@ data/local-store.json
 **/local-store.json
 data/dev-store.json
 **/dev-store.json
+models/whisper/*.bin
 .local/
 data/*.pem
 .turbo
